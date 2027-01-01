@@ -269,6 +269,72 @@ def tools_mode():
     print("PASS tools modes none/readonly/full, tool turns, MCP and schema migration")
 
 
+def tune_and_max_turns():
+    with fixture() as (f, b):
+        f.cli(
+            "add", "--name", "caploop", "--brief", "loop once",
+            "--tools-mode", "full", "--tool-turns", "12", "--time-limit", "300",
+        )
+        f.cli(
+            "add", "--name", "capdead", "--brief", "always cap",
+            "--tools-mode", "full", "--tool-turns", "10", "--time-limit", "120",
+        )
+        f.cli("add", "--name", "steady", "--brief", "idle")
+        # Nothing-to-tune and invalid values must fail loudly.
+        f.cli("tune", rc=1)
+        f.cli("tune", "--worker", "caploop", "--tool-turns", "0", rc=1)
+        f.cli("tune", "--name", "caploop", "--time-limit", "0", rc=1)
+        f.cli("tune", "--worker", "caploop", "--max-turns", "0", rc=1)
+
+        # Single-worker tune via --worker and --name alias.
+        res = f.cli("tune", "--worker", "caploop", "--tool-turns", "24", "--time-limit", "900")
+        check(res["updated"] == ["caploop"] and res["reset"] == [], "tune single")
+        check(
+            b.member("caploop")["tool_turns"] == 24 and b.member("caploop")["time_limit"] == 900,
+            "tune persisted",
+        )
+        check(b.member("capdead")["tool_turns"] == 10, "tune isolated")
+
+        # Run caploop alone via --max-restarts 1: turn 1 hits max turns, turn 2 gets nudge and clears it.
+        head = b.head()
+        with b.write():
+            b.update("capdead", state="waiting", parked_since_seq=head)
+            b.update("steady", state="waiting", parked_since_seq=head)
+        f.cli("run", "--max-restarts", "1")
+        check(b.member("caploop")["state"] == "waiting", "caploop recovered")
+        check(b.member("caploop")["retry_note"] is None, "retry_note cleared on launch")
+        check(b.messages()[-1]["text"] == "wrapped", "nudge delivered on retry")
+        wake2 = (f.turn("caploop", 2) / "wake.txt").read_text()
+        check("tool_turns=24" in wake2, "nudge uses tuned tool_turns")
+        err_ev = [e for e in f.events() if e["event"] == "worker_error" and e["name"] == "caploop"]
+        check(err_ev and err_ev[0].get("reason_code") == "max_turns_reached", "max_turns event")
+
+        # Exhausted capdead posts clear max turns reason and stops.
+        b.update("capdead", state="pending", failures=0)
+        f.cli("run", "--max-restarts", "0", rc=1)
+        check(b.member("capdead")["state"] == "stopped", "capdead stopped")
+        check("max turns reached" in (b.member("capdead")["last_error"] or ""), "last_error clear")
+        check("max turns reached" in b.messages()[-1]["text"], "coordinator alert clear")
+
+        # Bulk tune resets stopped worker without touching waiting ones' state.
+        res2 = f.cli("tune", "--tool-turns", "50", "--reset-stopped")
+        check(res2["reset"] == ["capdead"] and set(res2["updated"]) == {"caploop", "capdead", "steady"}, "bulk tune")
+        check(
+            b.member("capdead")["state"] == "pending"
+            and b.member("capdead")["failures"] == 0
+            and b.member("capdead")["last_error"] is None
+            and b.member("steady")["state"] == "waiting",
+            "reset stopped only",
+        )
+        check(b.member("steady")["tool_turns"] == 50, "bulk tool_turns applied")
+
+        # Schema migration test for retry_note.
+        b.db.execute("ALTER TABLE members DROP COLUMN retry_note")
+        status = f.cli("status", "--json")
+        check(all(m["retry_note"] is None for m in status["members"]), "retry_note migration")
+    print("PASS tune CLI, max_turns detection, retry nudge, exhausted alert and retry_note migration")
+
+
 if __name__ == "__main__":
-    for case in (board_contract, swarm, peers, mcp, isolation, legacy, tools_mode):
+    for case in (board_contract, swarm, peers, mcp, isolation, legacy, tools_mode, tune_and_max_turns):
         case()

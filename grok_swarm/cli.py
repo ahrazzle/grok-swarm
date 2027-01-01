@@ -29,6 +29,7 @@ HELP = {
     "read": "Read history or roster",
     "watch": "Wait for matching messages (timeout exits 124)",
     "model": "Change the model on the next wake",
+    "tune": "Update worker turn/time limits or reset stopped seats",
     "kill": "Terminate workers and remove their isolated workspaces",
     "export": "Export the roster, board and usage as JSON",
 }
@@ -121,6 +122,12 @@ def parser():
     c.add_argument(
         "--thinking", help="Grok: off, low, medium (default), high or xhigh. Fast defaults to low."
     )
+    c = cmd("tune")
+    c.add_argument("--worker", "--name", dest="name", default="all")
+    c.add_argument("--tool-turns", type=int)
+    c.add_argument("--time-limit", type=int)
+    c.add_argument("--max-turns", type=int)
+    c.add_argument("--reset-stopped", action="store_true")
     cmd("kill", True)
     c = cmd("watch")
     c.add_argument("--for", dest="recipient", required=True)
@@ -295,6 +302,14 @@ def execute(a):
                 return 0
             case "model":
                 result = b.model(a.name, a.model, a.thinking)
+            case "tune":
+                result = b.tune(
+                    a.name,
+                    tool_turns=a.tool_turns,
+                    time_limit=a.time_limit,
+                    max_turns=a.max_turns,
+                    reset_stopped=a.reset_stopped,
+                )
             case "kill":
                 result = b.kill(a.name)
             case "watch":

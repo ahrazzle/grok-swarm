@@ -44,6 +44,16 @@ def main():
     if name == "lost" and resume:
         print("session not found", file=sys.stderr)
         return 7
+    if name == "caploop":
+        if int(turn.name) == 1:
+            print("Error: max turns reached", file=sys.stderr)
+            return 1
+        reply = "wrapped" if "PREVIOUS ATTEMPT STOPPED: Error: max turns reached" in text else "no-nudge"
+        print(json.dumps(dict(result=reply, session_id=session, usage=dict(total_tokens=10))))
+        return 0
+    if name == "capdead":
+        print("Error: max turns reached", file=sys.stderr)
+        return 1
     if name == "broken":
         print("invalid json")
         return 0

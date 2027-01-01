@@ -43,7 +43,7 @@ CREATE TABLE members(
  has_started INTEGER DEFAULT 0, can_manage INTEGER, parked_since_seq INTEGER,
  mentions_only INTEGER DEFAULT 1, pid INTEGER, turns_run INTEGER DEFAULT 0,
  restart_count INTEGER DEFAULT 0, max_turns INTEGER, time_limit INTEGER, last_error TEXT,
- tools_mode TEXT NOT NULL DEFAULT 'none', tool_turns INTEGER,
+ tools_mode TEXT NOT NULL DEFAULT 'none', tool_turns INTEGER, retry_note TEXT,
  created_utc TEXT, updated_utc TEXT, pid_birth TEXT, retry_at REAL DEFAULT 0,
  failures INTEGER DEFAULT 0, reset_session INTEGER DEFAULT 0, cleaned INTEGER DEFAULT 0);
 CREATE TABLE messages(
@@ -160,6 +160,7 @@ class Board:
             ("backend", "TEXT NOT NULL DEFAULT 'vibe'"),
             ("tools_mode", "TEXT NOT NULL DEFAULT 'none'"),
             ("tool_turns", "INTEGER"),
+            ("retry_note", "TEXT"),
         )
         for column, ddl in additions:
             if columns and column not in columns:
@@ -467,6 +468,58 @@ class Board:
                 if (model, thinking) != (m["model"], m["thinking"]):
                     self.update(m["name"], model=model, thinking=thinking, reset_session=1)
         return dict(updated=[m["name"] for m in targets], model=model, thinking=thinking)
+
+    def tune(
+        self,
+        name="all",
+        tool_turns=None,
+        time_limit=None,
+        max_turns=None,
+        reset_stopped=False,
+        actor="coordinator",
+    ):
+        if tool_turns is None and time_limit is None and max_turns is None and not reset_stopped:
+            raise ValueError("nothing to tune")
+        if tool_turns is not None:
+            integer(tool_turns, 1)
+        if time_limit is not None:
+            integer(time_limit, 1)
+        if max_turns is not None:
+            integer(max_turns, 1)
+        updated, reset = [], []
+        with self.write():
+            targets = self._targets(actor, name)
+            for m in targets:
+                if m["state"] == "killed":
+                    raise ValueError("killed worker")
+                fields = {}
+                if tool_turns is not None:
+                    fields["tool_turns"] = tool_turns
+                if time_limit is not None:
+                    fields["time_limit"] = time_limit
+                if max_turns is not None:
+                    fields["max_turns"] = max_turns
+                if reset_stopped and m["state"] == "stopped":
+                    fields.update(
+                        state="pending",
+                        failures=0,
+                        retry_at=0,
+                        reset_session=1,
+                        last_error=None,
+                    )
+                    reset.append(m["name"])
+                if fields:
+                    self.update(m["name"], **fields)
+                    updated.append(m["name"])
+        result = dict(
+            updated=updated,
+            reset=reset,
+            tool_turns=tool_turns,
+            time_limit=time_limit,
+            max_turns=max_turns,
+        )
+        event(self.directory, "tuned", **result)
+        return result
 
     def kill(self, name, actor="coordinator"):
         with self.write():

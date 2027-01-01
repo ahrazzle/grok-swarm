@@ -58,13 +58,14 @@ def launch(board, name):
         seq = 0 if replay or m["backend"] == "codex" or name == "coordinator" else m["parked_since_seq"]
         messages = board.messages(seq, None)
         number = m["turns_run"] + 1
+        retry_note = m.get("retry_note")
         directory = board.directory / "turns" / name / f"{number:06d}"
         directory.mkdir(parents=True, exist_ok=True)
         turn = Turn(m, directory, board.head())
         pid = None
         try:
             model_settings(m["model"], m["thinking"], m["backend"])
-            args = workers.command(board, m, directory, messages)
+            args = workers.command(board, m, directory, messages, note=retry_note)
             with ExitStack() as stack:
                 out = stack.enter_context((directory / "stdout.json").open("wb"))
                 err = stack.enter_context((directory / "stderr.log").open("wb"))
@@ -94,6 +95,7 @@ def launch(board, name):
             turns_run=number,
             retry_at=0,
             reset_session=0,
+            retry_note=None,
         )
     event(
         board.directory,
@@ -120,9 +122,54 @@ def auto_cursor(board, turn):
     return turn.start_seq
 
 
+def _tail_text(path, limit=16384):
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - limit))
+            return fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def is_max_turns_error(turn):
+    haystacks = [turn.error or "", _tail_text(turn.directory / "stderr.log")]
+    haystacks.append(_tail_text(turn.directory / "stdout.json"))
+    return any("max turns reached" in text.lower() for text in haystacks)
+
+
+def max_turns_nudge(member):
+    if member["tools_mode"] != "none":
+        limit = member["tool_turns"] or member["max_turns"]
+        kind = "tool_turns"
+    else:
+        limit = member["max_turns"]
+        kind = "max_turns"
+    return (
+        f"PREVIOUS ATTEMPT STOPPED: Error: max turns reached ({kind}={limit}). "
+        "Do NOT restart full exploration from scratch. Check files already written in the workspace, "
+        "batch independent commands/reads, save partial state promptly, and return your board post "
+        "before hitting the turn limit."
+    )
+
+
 def failure(board, member, turn, rc, max_restarts):
     name = member["name"]
-    reason = f"rc={rc} {turn.error or 'see private turn logs'}"
+    hit_max_turns = is_max_turns_error(turn)
+    if hit_max_turns:
+        limit = (
+            (member["tool_turns"] or member["max_turns"])
+            if member["tools_mode"] != "none"
+            else member["max_turns"]
+        )
+        reason = f"rc={rc} max turns reached (limit={limit})"
+        nudge = max_turns_nudge(member)
+        reason_code = "max_turns_reached"
+    else:
+        reason = f"rc={rc} {turn.error or 'see private turn logs'}"
+        nudge = None
+        reason_code = None
     failures = member["failures"] + 1
     exhausted = failures > max_restarts
     board.update(
@@ -133,13 +180,16 @@ def failure(board, member, turn, rc, max_restarts):
         failures=0 if exhausted else failures,
         retry_at=0 if exhausted else time.time() + min(60, 2 ** min(failures - 1, 6)),
         reset_session=1,
+        retry_note=None if exhausted else nudge,
         mentions_only=1 if exhausted else member["mentions_only"],
         parked_since_seq=turn.start_seq if exhausted else member["parked_since_seq"],
     )
-    event(board.directory, "worker_error", name=name, rc=rc, failures=failures, error=reason)
+    extra = dict(reason_code=reason_code) if reason_code else {}
+    event(board.directory, "worker_error", name=name, rc=rc, failures=failures, error=reason, **extra)
     if exhausted:
+        detail = ", max turns reached" if hit_max_turns else ""
         return board._post(
-            name, f"@coordinator {name} stopped after {failures} failed attempts (rc={rc})."
+            name, f"@coordinator {name} stopped after {failures} failed attempts (rc={rc}{detail})."
         )
 
 
