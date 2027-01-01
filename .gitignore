@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.sqlite*
+*.egg-info/
+build/
+dist/
+*.log
+R4_PARITY.json
+LIVE_SMOKE_RECEIPT.json
+tests/receipts/
+target/
+.ruff_cache/

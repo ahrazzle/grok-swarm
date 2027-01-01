@@ -1,0 +1,6 @@
+grok-swarm
+
+Adapted from ahrazzle/vibe-swarm (including pull request 4).
+Copyright 2026 Silicon Concordat. Licensed under Apache-2.0.
+The Rust patch includes context from xai-org/grok-build.
+Copyright 2023-2026 SpaceXAI. Licensed under Apache-2.0.

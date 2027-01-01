@@ -1,0 +1,164 @@
+diff --git a/crates/codegen/xai-grok-pager-bin/src/main.rs b/crates/codegen/xai-grok-pager-bin/src/main.rs
+index 34d2e43..8663e13 100644
+--- a/crates/codegen/xai-grok-pager-bin/src/main.rs
++++ b/crates/codegen/xai-grok-pager-bin/src/main.rs
+@@ -61,6 +61,7 @@ fn process_identity(command: Option<&Command>, is_interactive: bool) -> Option<P
+             | Command::Doctor(_)
+             | Command::Leader(_)
+             | Command::Logout
++            | Command::Swarm(_)
+             | Command::Mcp(_)
+             | Command::Plugin(_)
+             | Command::Memory(_)
+@@ -102,6 +103,7 @@ fn command_needs_pre_sandbox_policy_heal(command: Option<&Command>) -> bool {
+             | Command::Leader(_)
+             | Command::Logout
+             | Command::Login { .. }
++            | Command::Swarm(_)
+             | Command::Mcp(_)
+             | Command::Plugin(_)
+             | Command::Memory(_)
+@@ -2262,6 +2264,7 @@ async fn async_main(mut args: PagerArgs) -> Result<()> {
+                 run_setup_command(json).await;
+                 return Ok(());
+             }
++            Command::Swarm(args) => return xai_grok_pager::swarm::run(args),
+             Command::Mcp(mcp_args) => {
+                 init_tracing_simple("cli");
+                 return xai_grok_pager::mcp_cmd::run(mcp_args).await;
+diff --git a/crates/codegen/xai-grok-pager/src/app/cli.rs b/crates/codegen/xai-grok-pager/src/app/cli.rs
+index 87f63ae..01adf1f 100644
+--- a/crates/codegen/xai-grok-pager/src/app/cli.rs
++++ b/crates/codegen/xai-grok-pager/src/app/cli.rs
+@@ -16,6 +16,8 @@ pub enum Command {
+     },
+     /// Check terminal, clipboard, color, and input support without starting Grok
+     Doctor(crate::doctor_cmd::DoctorArgs),
++    /// Coordinate local multi-agent workers on a shared board
++    Swarm(crate::swarm::SwarmArgs),
+     /// Manage running leader processes
+     Leader(LeaderMgmtArgs),
+     /// Sign out and clear cached credentials
+diff --git a/crates/codegen/xai-grok-pager/src/lib.rs b/crates/codegen/xai-grok-pager/src/lib.rs
+index ae1c529..13bc62d 100644
+--- a/crates/codegen/xai-grok-pager/src/lib.rs
++++ b/crates/codegen/xai-grok-pager/src/lib.rs
+@@ -52,6 +52,7 @@ pub mod share_cmd;
+ pub mod signal_streams;
+ pub mod slash;
+ pub mod startup;
++pub mod swarm;
+ pub mod tips;
+ pub mod tool_usage;
+ pub mod tutorial_docs;
+diff --git a/crates/codegen/xai-grok-pager/src/swarm.rs b/crates/codegen/xai-grok-pager/src/swarm.rs
+new file mode 100644
+index 0000000..6781ad3
+--- /dev/null
++++ b/crates/codegen/xai-grok-pager/src/swarm.rs
+@@ -0,0 +1,105 @@
++//! Native pager entry point. Keep the SQLite writer and scheduler in one engine.
++//! Using exec preserves signal delivery, stdio, and watch's timeout status (124).
++use clap::{Args, ValueEnum};
++use std::ffi::OsString;
++use std::process::Command;
++
++#[derive(Debug, Clone, Copy, ValueEnum)]
++pub enum Operation {
++    Init,
++    Add,
++    Post,
++    Read,
++    Watch,
++    Run,
++    Status,
++    Kill,
++    Start,
++    Stop,
++    Model,
++    Coordinate,
++    Mcp,
++    Bridge,
++    Export,
++    Doctor,
++}
++
++#[derive(Debug, Clone, Args)]
++#[command(after_help = "Use grok-swarm <operation> --help for engine options.")]
++pub struct SwarmArgs {
++    /// Board or supervisor operation
++    pub operation: Operation,
++    /// Options for this operation, forwarded verbatim to grok-swarm
++    #[arg(
++        trailing_var_arg = true,
++        allow_hyphen_values = true,
++        value_name = "ARG"
++    )]
++    pub args: Vec<OsString>,
++}
++
++impl SwarmArgs {
++    fn command(self, engine: OsString) -> Command {
++        let mut cmd = Command::new(engine);
++        let name = self
++            .operation
++            .to_possible_value()
++            .expect("visible operation");
++        cmd.arg(name.get_name()).args(self.args);
++        cmd
++    }
++}
++
++pub fn run(args: SwarmArgs) -> anyhow::Result<()> {
++    let engine = std::env::var_os("GROK_SWARM_BIN").unwrap_or_else(|| "grok-swarm".into());
++    let mut cmd = args.command(engine);
++    #[cfg(unix)]
++    {
++        use std::os::unix::process::CommandExt;
++        let err = cmd.exec();
++        Err(anyhow::Error::new(err)
++            .context("cannot execute grok-swarm (check PATH or GROK_SWARM_BIN)"))
++    }
++    #[cfg(not(unix))]
++    {
++        let status = cmd.status()?;
++        std::process::exit(status.code().unwrap_or(1))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use clap::Parser;
++
++    #[derive(Parser)]
++    struct Parse {
++        #[command(flatten)]
++        args: SwarmArgs,
++    }
++
++    #[test]
++    fn operations_round_trip() {
++        for op in [
++            "init", "add", "post", "read", "watch", "run", "status", "kill",
++        ] {
++            let cmd = Parse::try_parse_from(["swarm", op, "--swarm", "one"])
++                .unwrap()
++                .args
++                .command("engine".into());
++            assert_eq!(cmd.get_args().collect::<Vec<_>>(), [op, "--swarm", "one"]);
++        }
++        assert!(Parse::try_parse_from(["swarm", "other"]).is_err());
++    }
++
++    #[test]
++    fn preserve_values_without_a_shell() {
++        let text = "@worker 'quoted' $HOME\nsecond line";
++        let cmd = Parse::try_parse_from(["swarm", "post", "--text", text])
++            .unwrap()
++            .args
++            .command("engine with spaces".into());
++        assert_eq!(cmd.get_program(), "engine with spaces");
++        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["post", "--text", text]);
++    }
++}

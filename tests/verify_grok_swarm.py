@@ -1,0 +1,195 @@
+"""Deterministic acceptance tests, including CLI, scheduler, MCP and real Git."""
+
+import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+from support import ROOT, check, fixture
+
+from grok_swarm.board import FAST, Board, mentions, model_settings
+from grok_swarm.supervisor import admitted
+from grok_swarm.workspaces import git
+
+
+def board_contract():
+    with fixture() as (f, b):
+        check(b.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "WAL")
+        check(mentions("@A @a @a-b e@x.org @@no @all") == ["a", "a-b", "all"], "mention parsing")
+        check(
+            model_settings() == ("grok-4.7", "medium") and model_settings(FAST)[1] == "low", "defaults"
+        )
+        for level in ("off", "low", "medium", "high", "xhigh"):
+            check(model_settings(FAST, level)[1] == level, "level")
+        for name in ("all", "coordinator", "../escape", "A"):
+            f.cli("add", "--name", name, "--brief", "invalid", rc=1)
+        f.cli("add", "--name", "dev", "--tasks", "one", "two", "--brief", "review")
+        b.post("dev-1", "@ALL attention")
+        check(len(b.matches("dev-1", 2)) == 0 and len(b.matches("dev-2", 2)) == 1, "self suppression")
+        check([m["seq"] for m in b.messages(limit=2)] == [2, 3], "tail")
+        check([m["seq"] for m in b.messages(seqs=[3, 1])] == [1, 3], "lookup")
+        f.cli("post", "--external", "--as", "antigravity", "--text", "[milestone] review")
+        result = f.cli("watch", "--for", "coordinator", "--since", "3", "--timeout", "0", "--json")
+        check(result["messages"][0]["sender"] == "antigravity", "external bridge")
+        f.cli("watch", "--for", "dev-1", "--since", "3", "--timeout", "0", rc=124)
+
+        def writer(i):
+            with Board(f.path) as peer:
+                return peer.post("coordinator", f"concurrent {i}")["seq"]
+
+        with ThreadPoolExecutor(6) as pool:
+            check(sorted(pool.map(writer, range(36))) == list(range(5, 41)), "concurrent commits")
+        check(b.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "integrity")
+    print("PASS WAL, names, effort, routing, external bridge, cursors and 36 concurrent commits")
+
+
+def swarm():
+    with fixture() as (f, b):
+        f.cli("add", "--name", "alpha", "--brief", "initiate", "--context", "500k")
+        f.cli("add", "--name", "beta", "--brief", "answer", "--model", FAST)
+        result = f.cli("run", "--max-wakes", "5")
+        check(result["idle"] and result["wakes"] == 4, "four turns")
+        check(all(m["state"] == "waiting" and not m["pid"] for m in b.roster()), "waiting")
+        check(b.messages()[-1]["text"] == "[done] @coordinator ACK", "handoff")
+        check(f.cli("run")["wakes"] == 0, "duplicate wake")
+        for name in ("alpha", "beta"):
+            first, second = [json.loads((f.turn(name, i) / "argv.json").read_text()) for i in (1, 2)]
+            check(
+                first[first.index("--session-id") + 1] == second[second.index("--resume") + 1], "session"
+            )
+            check("--context" not in first and "--continue" not in second, "fallback")
+        check(any(e["event"] == "context_unsupported" for e in f.events()), "context event")
+        f.env["FAKE_CONTEXT"] = "1"
+        old = b.member("alpha")["session_id"]
+        f.cli("model", "--name", "alpha", "--model", FAST, "--thinking", "off")
+        b.post("coordinator", "@alpha follow up")
+        f.cli("run")
+        args = json.loads((f.turn("alpha", 3) / "argv.json").read_text())
+        check(
+            args[args.index("--context") + 1] == "500k"
+            and args[args.index("--reasoning-effort") + 1] == "none",
+            "context/off",
+        )
+        check(b.member("alpha")["session_id"] != old and "--session-id" in args, "reset")
+        check(f.cli("export")["members"][0]["usage"]["total_tokens"] == 30, "usage")
+    print("PASS two-way mentions, resume, idle, capability fallback, model reset, export")
+
+
+def peers():
+    with fixture(1) as (f, b):
+        for backend in ("vibe", "codex", "grok"):
+            f.cli("add", "--backend", backend, "--name", backend, "--brief", "check")
+        f.cli("coordinate", "--brief", "summarize")
+        f.cli("run")
+        b.post("vibe", "[done] report")
+        check(f.cli("run")["wakes"] == 1 and b.member("coordinator")["turns_run"] == 2, "coordinator")
+        check(
+            {"Vibe online", "Codex online", "grok online", "summary"}
+            <= {m["text"] for m in b.messages()},
+            "peers",
+        )
+        check(len(f.cli("status", "--json")["members"]) == 4, "roster")
+        live = 0
+        for event in f.events():
+            live += {"turn_start": 1, "turn_end": -1}.get(event["event"], 0)
+            check(0 <= live <= 1, "slot guard")
+        check(
+            live == 0
+            and not admitted(7, 0, 0, 1)
+            and not admitted(10, 13, 0, 1)
+            and not admitted(10, 1, 1, 1),
+            "guard",
+        )
+    print("PASS mixed backend adapters, Grok coordinator, slot, memory and load guards")
+
+
+def mcp():
+    with fixture() as (f, b):
+        b.add_member("lead", "delegate", can_manage=True)
+        b.add_member("other", "stay")
+
+        def request(i, method, **params):
+            return json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params)) + "\n"
+
+        def tool(i, operation, **args):
+            return request(i, "tools/call", name="swarm_" + operation, arguments=args)
+
+        payload = (
+            "bad\n"
+            + request(1, "initialize", protocolVersion="2025-06-18")
+            + '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+            + request(2, "tools/list")
+            + tool(3, "manage", action="add", name="helper", brief="assist")
+            + tool(4, "manage", action="kill", name="other")
+            + tool(5, "post_message", text="@helper check")
+            + tool(6, "read_board", since=2)
+            + tool(7, "wait", since=4)
+        )
+        rows = f.cli("mcp", "--as", "lead", "--allow-manage", stdin=payload)
+        check(len(rows) == 8 and rows[0]["error"]["code"] == -32700, "framing")
+        check(len(rows[2]["result"]["tools"]) == 4 and rows[4]["result"]["isError"], "tools")
+        check(all(not rows[i]["result"]["isError"] for i in (3, 5, 6, 7)), "MCP calls")
+        check(
+            b.member("helper")["parent_name"] == "lead" and b.member("lead")["state"] == "waiting",
+            "authority",
+        )
+        bridge = f.cli("bridge")["mcpServers"]["grok-swarm"]
+        b.post("lead", "[done] ready")
+        raw = subprocess.check_output(
+            [bridge["command"], *bridge["args"]], input=tool(1, "wait", since=4), text=True, timeout=3
+        )
+        body = json.loads(json.loads(raw)["result"]["content"][0]["text"])
+        check(body["messages"][0]["sender"] == "lead" and body["cursor"] == 5, "Antigravity bridge")
+        denied = f.cli("mcp", stdin=tool(1, "manage", action="kill", name="all"))
+        check(denied[0]["result"]["isError"], "management opt-in")
+    print("PASS MCP negotiation, protocol errors, four tools and delegated permissions")
+
+
+def isolation():
+    with fixture() as (f, b):
+        git(f.work, "init", "-q")
+        original = f.work / "sample"
+        original.write_text("source")
+        git(f.work, "add", "sample")
+        git(
+            f.work,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "seed",
+        )
+        for mode in ("share", "branch", "inherit"):
+            b.add_member(mode, "inspect", workspace=mode)
+            path = Path(b.member(mode)["workspace_path"])
+            if mode == "inherit":
+                check(path == f.work, "inherit")
+            else:
+                check((path / ".git").is_file() == (mode == "share"), "worktree/clone")
+                (path / "sample").write_text("edit")
+            b.kill(mode)
+            check(path.exists() == (mode == "inherit") and original.read_text() == "source", "teardown")
+        check(not git(f.work, "branch", "--list", "vibe-swarm/*"), "branch leak")
+    print("PASS inherited workspace, Git worktree, isolated clone and teardown")
+
+
+def legacy():
+    with fixture() as (f, b):
+        b.add_member("old", "legacy", backend="vibe")
+        b.db.execute("ALTER TABLE members DROP COLUMN backend")
+        status = subprocess.check_output(
+            [ROOT / "bin/grok-build-swarm", "status", "--swarm", "test", "--json"], env=f.env
+        )
+        check(json.loads(status)["members"][0]["backend"] == "vibe", "migration")
+        b.add_member("new", "current")
+        check(b.member("new")["backend"] == "grok", "new default")
+    print("PASS legacy schema migration, backend defaults and alias")
+
+
+if __name__ == "__main__":
+    for case in (board_contract, swarm, peers, mcp, isolation, legacy):
+        case()
