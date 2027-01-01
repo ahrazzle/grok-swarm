@@ -190,6 +190,85 @@ def legacy():
     print("PASS legacy schema migration, backend defaults and alias")
 
 
+def tools_mode():
+    with fixture() as (f, b):
+        f.cli("add", "--name", "plain", "--brief", "no tools")
+        f.cli(
+            "add", "--name", "reader", "--brief", "read only",
+            "--tools-mode", "readonly", "--tool-turns", "8",
+        )
+        f.cli("add", "--name", "writer", "--brief", "full tools", "--tools-mode", "full")
+        f.cli("add", "--backend", "codex", "--name", "cx", "--brief", "check", "--tools-mode", "full")
+        f.cli("add", "--name", "bad", "--brief", "x", "--tools-mode", "sideways", rc=2)
+        f.cli("add", "--name", "bad2", "--brief", "x", "--tools-mode", "full", "--tool-turns", "0", rc=1)
+        plain = b.member("plain")
+        check(plain["tools_mode"] == "none" and plain["tool_turns"] == plain["max_turns"], "none defaults")
+        reader = b.member("reader")
+        check(reader["tools_mode"] == "readonly" and reader["tool_turns"] == 8, "readonly persisted")
+        writer = b.member("writer")
+        check(writer["tools_mode"] == "full" and writer["tool_turns"] == 30, "full default turns")
+        f.cli("run")
+        check(b.member("cx")["state"] == "waiting", "codex ignores tools_mode")
+
+        def argv(name):
+            return json.loads((f.turn(name) / "argv.json").read_text())
+
+        def value(args, flag):
+            return args[args.index(flag) + 1]
+
+        locked = argv("plain")
+        check(value(locked, "--permission-mode") == "dontAsk", "none permission")
+        check(value(locked, "--tools") == "WebSearch", "none tools")
+        check("--disable-web-search" in locked, "none web search off")
+        check(value(locked, "--disallowed-tools") == "search_tool,use_tool", "none disallowed")
+        check(value(locked, "--max-turns") == str(plain["max_turns"]), "none max turns")
+        for name, mode, turns in (("reader", "plan", "8"), ("writer", "bypassPermissions", "30")):
+            args = argv(name)
+            check(value(args, "--permission-mode") == mode, mode)
+            check(
+                "--tools" not in args
+                and "--disable-web-search" not in args
+                and "--disallowed-tools" not in args,
+                "locks dropped",
+            )
+            check(value(args, "--max-turns") == turns, "tool turns")
+            check("--no-subagents" in args and "--no-memory" in args, "grok guards")
+            check("Use the available tools" in (f.turn(name) / "wake.txt").read_text(), "tool prompt")
+        check(
+            "No author prefix, quotes, JSON or tools."
+            in (f.turn("plain") / "wake.txt").read_text(),
+            "none prompt unchanged",
+        )
+
+        b.add_member("lead", "delegate", can_manage=True)
+        payload = json.dumps(
+            dict(
+                jsonrpc="2.0",
+                id=1,
+                method="tools/call",
+                params=dict(
+                    name="swarm_manage",
+                    arguments=dict(
+                        action="add", name="mcpworker", brief="assist",
+                        tools_mode="full", tool_turns=5,
+                    ),
+                ),
+            )
+        ) + "\n"
+        rows = f.cli("mcp", "--as", "lead", "--allow-manage", stdin=payload)
+        check(not rows[0]["result"]["isError"], "MCP tools_mode add")
+        member = b.member("mcpworker")
+        check(member["tools_mode"] == "full" and member["tool_turns"] == 5, "MCP persisted")
+
+        b.db.execute("ALTER TABLE members DROP COLUMN tools_mode")
+        b.db.execute("ALTER TABLE members DROP COLUMN tool_turns")
+        status = f.cli("status", "--json")
+        check(all(m["tools_mode"] == "none" for m in status["members"]), "migration default")
+        f.cli("add", "--name", "after", "--brief", "post migration", "--tools-mode", "readonly")
+        check(b.member("after")["tools_mode"] == "readonly", "post-migration add")
+    print("PASS tools modes none/readonly/full, tool turns, MCP and schema migration")
+
+
 if __name__ == "__main__":
-    for case in (board_contract, swarm, peers, mcp, isolation, legacy):
+    for case in (board_contract, swarm, peers, mcp, isolation, legacy, tools_mode):
         case()

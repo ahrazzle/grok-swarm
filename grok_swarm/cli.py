@@ -91,6 +91,18 @@ def parser():
     c.add_argument("--max-turns", type=int, default=40)
     c.add_argument("--time-limit", type=int, default=600)
     c.add_argument("--backend", default="grok", choices=("vibe", "codex", "grok"))
+    c.add_argument(
+        "--tools-mode",
+        default="none",
+        choices=("none", "readonly", "full"),
+        help="Grok tool access per wake: none (default), readonly (plan) or full (execute).",
+    )
+    c.add_argument(
+        "--tool-turns",
+        type=int,
+        default=None,
+        help="Grok CLI turns per wake when --tools-mode is not none (default 30).",
+    )
     group = c.add_mutually_exclusive_group()
     group.add_argument("--n", type=int)
     group.add_argument("--tasks", nargs="+")
@@ -270,6 +282,8 @@ def execute(a):
                     a.max_turns,
                     a.time_limit,
                     backend=a.backend,
+                    tools_mode=a.tools_mode,
+                    tool_turns=a.tool_turns,
                     context=a.context,
                 )
             case "post":

@@ -67,6 +67,15 @@ TOOLS = [
                 "type": "integer",
                 "description": "Optional max turns per wake (1..60, default 40).",
             },
+            "tools_mode": {
+                "enum": ["none", "readonly", "full"],
+                "type": "string",
+                "description": "Optional Grok tool access per wake: none (default), readonly (plan) or full (execute).",
+            },
+            "tool_turns": {
+                "type": "integer",
+                "description": "Optional Grok CLI turns per wake when tools_mode is not none (default 30).",
+            },
             "time_limit": {
                 "type": "integer",
                 "description": "Optional wall-clock seconds per wake (60..1800, default 600).",
@@ -116,6 +125,12 @@ def call(board, agent, manage, tool, args):
             raise ValueError("max_turns must be <= 60")
         if time_limit > 1800:
             raise ValueError("time_limit must be <= 1800")
+        tools_mode = args.get("tools_mode", "none")
+        if tools_mode not in ("none", "readonly", "full"):
+            raise ValueError("tools_mode must be none, readonly or full")
+        tool_turns = args.get("tool_turns")
+        if tool_turns is not None:
+            tool_turns = integer(tool_turns, 1)
         return board.add_member(
             name,
             args.get("brief"),
@@ -128,6 +143,8 @@ def call(board, agent, manage, tool, args):
             tasks=args.get("tasks"),
             max_turns=max_turns,
             time_limit=time_limit,
+            tools_mode=tools_mode,
+            tool_turns=tool_turns,
             actor=agent,
         )
     if action == "model":

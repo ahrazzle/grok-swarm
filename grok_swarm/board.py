@@ -28,6 +28,7 @@ DEFAULTS = {"grok": DEFAULT_MODEL, "vibe": VIBE_MODEL, "codex": "default"}
 CODEX_LEVELS = ("low", "medium", "high", "xhigh", "ultra")
 GROK_MODELS = ("grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5")
 GROK_LEVELS = ("off", "low", "medium", "high", "xhigh")
+TOOLS_MODES = ("none", "readonly", "full")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
 MENTION = re.compile(r"(?<![\w.+%@-])@([a-z0-9][a-z0-9_-]{0,23})(?![\w-])", re.I | re.ASCII)
 SCHEMA = """
@@ -42,6 +43,7 @@ CREATE TABLE members(
  has_started INTEGER DEFAULT 0, can_manage INTEGER, parked_since_seq INTEGER,
  mentions_only INTEGER DEFAULT 1, pid INTEGER, turns_run INTEGER DEFAULT 0,
  restart_count INTEGER DEFAULT 0, max_turns INTEGER, time_limit INTEGER, last_error TEXT,
+ tools_mode TEXT NOT NULL DEFAULT 'none', tool_turns INTEGER,
  created_utc TEXT, updated_utc TEXT, pid_birth TEXT, retry_at REAL DEFAULT 0,
  failures INTEGER DEFAULT 0, reset_session INTEGER DEFAULT 0, cleaned INTEGER DEFAULT 0);
 CREATE TABLE messages(
@@ -152,17 +154,23 @@ class Board:
         self._migrate()
 
     def _migrate(self):
-        # Boards created before the backend column existed still open cleanly.
+        # Boards created before a column existed still open cleanly.
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(members)")}
-        if columns and "backend" not in columns:
-            try:
-                self.db.execute("ALTER TABLE members ADD COLUMN backend TEXT NOT NULL DEFAULT 'vibe'")
-            except sqlite3.OperationalError:
-                # A concurrent opener may have migrated first; fail only if still absent.
-                if "backend" not in {
-                    row["name"] for row in self.db.execute("PRAGMA table_info(members)")
-                }:
-                    raise
+        additions = (
+            ("backend", "TEXT NOT NULL DEFAULT 'vibe'"),
+            ("tools_mode", "TEXT NOT NULL DEFAULT 'none'"),
+            ("tool_turns", "INTEGER"),
+        )
+        for column, ddl in additions:
+            if columns and column not in columns:
+                try:
+                    self.db.execute(f"ALTER TABLE members ADD COLUMN {column} {ddl}")
+                except sqlite3.OperationalError:
+                    # A concurrent opener may have migrated first; fail only if still absent.
+                    if column not in {
+                        row["name"] for row in self.db.execute("PRAGMA table_info(members)")
+                    }:
+                        raise
 
     @classmethod
     def init(cls, path, swarm, title, workdir, max_concurrent=4):
@@ -328,6 +336,8 @@ class Board:
         max_turns=40,
         time_limit=600,
         backend="grok",
+        tools_mode="none",
+        tool_turns=None,
         actor="coordinator",
         context=None,
         coordinator=False,
@@ -343,6 +353,11 @@ class Board:
         model, thinking = model_settings(model, thinking, backend)
         integer(max_turns, 1)
         integer(time_limit, 1)
+        if tools_mode not in TOOLS_MODES:
+            raise ValueError(f"tools_mode must be one of {TOOLS_MODES}")
+        if tool_turns is None:
+            tool_turns = 30 if tools_mode != "none" else max_turns
+        integer(tool_turns, 1)
         if actor != "coordinator" and can_manage:
             raise PermissionError("cannot delegate management")
         if tasks is not None:
@@ -381,7 +396,8 @@ class Board:
                         """INSERT INTO members
                         (name,parent_name,model,thinking,backend,role,state,workspace_mode,workspace_path,
                          worktree_branch,session_id,can_manage,parked_since_seq,max_turns,time_limit,
-                         created_utc,updated_utc) VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?)""",
+                         tools_mode,tool_turns,created_utc,updated_utc)
+                         VALUES(?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             worker,
                             actor,
@@ -397,6 +413,8 @@ class Board:
                             self.head(),
                             max_turns,
                             time_limit,
+                            tools_mode,
+                            tool_turns,
                             now(),
                             now(),
                         ),
